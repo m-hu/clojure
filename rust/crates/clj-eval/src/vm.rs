@@ -6870,9 +6870,9 @@ struct RedState {
     rng: i64,
 }
 
-/// A RED-gateway walk's state: native fields plus the pending
-/// lines, or the materialized accumulator once an item needs the
-/// ordinary road (exactly like [`UpdRedState`]).
+/// A RED-gateway walk's state: native fields plus the growing output,
+/// or the materialized accumulator once an item needs the ordinary
+/// road (exactly like [`UpdRedState`]).
 enum RedWalk {
     Native {
         acc: Value,
@@ -6882,7 +6882,6 @@ enum RedWalk {
         state: RedState,
         o_base: Vec<Value>,
         o_meta: Option<Map>,
-        lines: Vec<Value>,
         touched: bool,
     },
     Vals(Value),
@@ -7114,22 +7113,22 @@ fn redgw_init(
 
 /// Rebuild the accumulator a native walk leaves behind: the five
 /// threaded fields assoc'd back over the original state map (extra
-/// keys and both metas preserved, like the assoc/`conj` chain).
+/// keys and both metas preserved, like the assoc/`conj` chain). The
+/// output was appended directly to `o_base`, so materialization does
+/// not need a second buffer proportional to the number of arrivals.
 fn red_materialize(
     st: Map,
     st_meta: Option<Map>,
     state: &RedState,
     keys: &[Value],
-    mut o_base: Vec<Value>,
+    o_base: Vec<Value>,
     o_meta: Option<Map>,
-    lines: Vec<Value>,
 ) -> Value {
     let mut st = st;
     let vals = [state.q, state.avg, state.now, state.count, state.rng];
     for (key, val) in [7usize, 8, 11, 9, 10].iter().zip(vals) {
         st.insert_mut(keys[*key].clone(), Value::Int(val));
     }
-    o_base.extend(lines);
     Value::Vector(clj_value::Vector::from_vec(vec![
         Value::Map(st.with_meta(st_meta)),
         Value::Vector(clj_value::Vector::from_vec(o_base).with_meta(o_meta)),
@@ -7231,14 +7230,13 @@ fn redgw_walk(
         state: init.state,
         o_base: init.o_base,
         o_meta: init.o_meta,
-        lines: Vec::new(),
         touched: false,
     };
     walk_seq(ev, coll, |ev, head| {
         if let RedWalk::Native {
             params,
             state: st,
-            lines,
+            o_base,
             touched,
             ..
         } = &mut state
@@ -7246,7 +7244,7 @@ fn redgw_walk(
             if let Value::Int(t) = head {
                 *touched = true;
                 red_advance(params, st, *t)?;
-                lines.push(if red_arrive(params, st)? {
+                o_base.push(if red_arrive(params, st)? {
                     enq_s.clone()
                 } else {
                     drop_s.clone()
@@ -7262,9 +7260,8 @@ fn redgw_walk(
                 state: stt,
                 o_base,
                 o_meta,
-                lines,
                 ..
-            } => red_materialize(st, st_meta, &stt, keys, o_base, o_meta, lines),
+            } => red_materialize(st, st_meta, &stt, keys, o_base, o_meta),
             RedWalk::Vals(cur) => cur,
         };
         let walk = redgw_step_vals(ev, f, prepared.as_ref(), &mut cur, head);
@@ -7283,11 +7280,8 @@ fn redgw_walk(
             state: stt,
             o_base,
             o_meta,
-            lines,
             ..
-        } => Ok(red_materialize(
-            st, st_meta, &stt, keys, o_base, o_meta, lines,
-        )),
+        } => Ok(red_materialize(st, st_meta, &stt, keys, o_base, o_meta)),
         RedWalk::Vals(v) => Ok(v),
     }
 }
