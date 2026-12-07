@@ -60,15 +60,41 @@ jobs:
           (cd candidate/rust && cargo build --release --locked --no-default-features -p clojure-rs)
           (cd baseline/rust && cargo build --release --locked --no-default-features -p clojure-rs)
           mkdir -p "$RUNNER_TEMP/bin"
-          cp candidate/rust/target/release/clojure-rs "$RUNNER_TEMP/bin/from"
+          cp candidate/rust/target/release/clojure-rs "$RUNNER_TEMP/bin/from-class"
           cp baseline/rust/target/release/clojure-rs "$RUNNER_TEMP/bin/to"
+
+      - name: Build candidate with the system allocator
+        run: |
+          set -euo pipefail
+          main=candidate/rust/src/bin/clojure-rs/main.rs
+          cp "$main" "$RUNNER_TEMP/main-classalloc.rs"
+          restore_main() {
+            cp "$RUNNER_TEMP/main-classalloc.rs" "$main"
+          }
+          trap restore_main EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("candidate/rust/src/bin/clojure-rs/main.rs")
+          s = p.read_text()
+          start = s.index("/// Linux builds allocate through the size-class allocator")
+          end = s.index("\n\n", s.index("static ALLOC", start))
+          p.write_text(s[:start] + s[end + 2:])
+          PY
+          bash candidate/scripts/bench/hot-text/regen-run.sh \
+            candidate/rust "$RUNNER_TEMP/hot-text-from-system.ld"
+          cp "$RUNNER_TEMP/hot-text-from-system.ld" candidate/rust/hot-text.ld
+          (cd candidate/rust && cargo build --release --locked --no-default-features -p clojure-rs)
+          cp candidate/rust/target/release/clojure-rs "$RUNNER_TEMP/bin/from-system"
+          restore_main
+          trap - EXIT
 
       - name: Measure and verify cases 6–8
         run: |
           set -euo pipefail
           script="$GITHUB_WORKSPACE/snippets/src/math/eigen/symmetric_eigen/solution.clj"
           data="$GITHUB_WORKSPACE/candidate/.github/testdata/h2h-rss"
-          for side in from to; do
+          for side in to from-class from-system; do
             for case in 6 7 8; do
               for repeat in 1 2 3 4 5; do
                 /usr/bin/time -f '%M' \
@@ -80,28 +106,33 @@ jobs:
               done
             done
           done
-          ROOT="$RUNNER_TEMP" python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          ROOT="$RUNNER_TEMP" python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import os
           import statistics
           from pathlib import Path
 
           root = Path(os.environ["ROOT"])
-          print("| case | master median RSS (KiB) | candidate median RSS (KiB) |")
-          print("|---|---:|---:|")
+          print(
+              "| case | master median RSS (KiB) | "
+              "candidate ClassAlloc (KiB) | candidate system allocator (KiB) |"
+          )
+          print("|---|---:|---:|---:|")
           for case in (6, 7, 8):
               values = {
                   side: [
                       int((root / f"rss-{side}-{case}-{repeat}").read_text().strip())
                       for repeat in range(1, 6)
                   ]
-                  for side in ("to", "from")
+                  for side in ("to", "from-class", "from-system")
               }
               print(
                   f"| {case} | {statistics.median(values['to']):.0f} "
-                  f"| {statistics.median(values['from']):.0f} |"
+                  f"| {statistics.median(values['from-class']):.0f} "
+                  f"| {statistics.median(values['from-system']):.0f} |"
               )
               print(
                   f"case {case}: master={values['to']} KiB; "
-                  f"candidate={values['from']} KiB"
+                  f"candidate-ClassAlloc={values['from-class']} KiB; "
+                  f"candidate-system={values['from-system']} KiB"
               )
           PY
