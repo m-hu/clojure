@@ -1,0 +1,107 @@
+name: h2h-rss-probe
+
+on:
+  push:
+    branches:
+      - h2h-rss-probe-*
+
+permissions:
+  contents: read
+
+jobs:
+  symmetric-eigen:
+    name: Symmetric-eigen interpreter RSS
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@v5
+        with:
+          path: candidate
+
+      - name: Check out master baseline
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}
+          ref: master
+          path: baseline
+
+      - name: Check out Clojure snippet
+        uses: actions/checkout@v5
+        with:
+          repository: hhh-pa/clojure-code-snippet
+          ref: master
+          path: snippets
+
+      - name: Install Valgrind and GNU time
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q valgrind time
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            candidate/rust
+            baseline/rust
+
+      - name: Regenerate interpreter hot-text orders
+        run: |
+          bash candidate/scripts/bench/hot-text/regen-run.sh \
+            candidate/rust "$RUNNER_TEMP/hot-text-from.ld"
+          bash candidate/scripts/bench/hot-text/regen-run.sh \
+            baseline/rust "$RUNNER_TEMP/hot-text-to.ld"
+          cp "$RUNNER_TEMP/hot-text-from.ld" candidate/rust/hot-text.ld
+          cp "$RUNNER_TEMP/hot-text-to.ld" baseline/rust/hot-text.ld
+
+      - name: Build interpreter binaries
+        run: |
+          (cd candidate/rust && cargo build --release --locked --no-default-features -p clojure-rs)
+          (cd baseline/rust && cargo build --release --locked --no-default-features -p clojure-rs)
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp candidate/rust/target/release/clojure-rs "$RUNNER_TEMP/bin/from"
+          cp baseline/rust/target/release/clojure-rs "$RUNNER_TEMP/bin/to"
+
+      - name: Measure and verify cases 6–8
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/snippets/src/math/eigen/symmetric_eigen/solution.clj"
+          data="$GITHUB_WORKSPACE/candidate/.github/testdata/h2h-rss"
+          for side in from to; do
+            for case in 6 7 8; do
+              for repeat in 1 2 3 4 5; do
+                /usr/bin/time -f '%M' \
+                  -o "$RUNNER_TEMP/rss-$side-$case-$repeat" \
+                  "$RUNNER_TEMP/bin/$side" run "$script" \
+                  < "$data/case$case.in" \
+                  > "$RUNNER_TEMP/out-$side-$case-$repeat"
+                cmp "$data/case$case.out" "$RUNNER_TEMP/out-$side-$case-$repeat"
+              done
+            done
+          done
+          ROOT="$RUNNER_TEMP" python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import statistics
+          from pathlib import Path
+
+          root = Path(os.environ["ROOT"])
+          print("| case | master median RSS (KiB) | candidate median RSS (KiB) |")
+          print("|---|---:|---:|")
+          for case in (6, 7, 8):
+              values = {
+                  side: [
+                      int((root / f"rss-{side}-{case}-{repeat}").read_text().strip())
+                      for repeat in range(1, 6)
+                  ]
+                  for side in ("to", "from")
+              }
+              print(
+                  f"| {case} | {statistics.median(values['to']):.0f} "
+                  f"| {statistics.median(values['from']):.0f} |"
+              )
+              print(
+                  f"case {case}: master={values['to']} KiB; "
+                  f"candidate={values['from']} KiB"
+              )
+          PY
