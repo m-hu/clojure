@@ -29,13 +29,21 @@ build() { # label: a fresh link with the order now in rust/hot-text.ld
 cp "$out/A-hot-text.ld" rust/hot-text.ld
 build A
 
-# Order B: the compiler corpus joins the interpreter's run workloads.
+# Order B: the compiler corpus joins the interpreter's run workloads. Programs
+# that exit non-zero on empty stdin (the corpus's error tests) are left out:
+# the regeneration requires every workload to succeed.
 corpus="docs/spec/i259-native-compiler/corpus"
 runws="scripts/bench/hot-text/run-workloads"
+kept=0
 for f in "$corpus"/*.clj; do
-  if [ -e "$runws/$(basename "$f")" ]; then echo "name collision: $f"; exit 1; fi
+  base=$(basename "$f")
+  if [ -e "$runws/$base" ]; then echo "name collision: $f"; exit 1; fi
+  if timeout 60 "$out/A-clojure-rs" run "$f" < /dev/null > /dev/null 2>&1; then
+    cp "$f" "$runws/$base"
+    kept=$((kept + 1))
+  fi
 done
-cp "$corpus"/*.clj "$runws/"
+echo "corpus programs kept for order B: $kept of $(ls "$corpus"/*.clj | wc -l)"
 "$out/hot-text" regen-run "$root/rust" "$out/B-hot-text.ld" > "$out/regen-B.log" 2>&1 \
   || { tail -30 "$out/regen-B.log"; exit 1; }
 for f in "$corpus"/*.clj; do rm -f "$runws/$(basename "$f")"; done
