@@ -125,8 +125,8 @@ func workloadFiles(dir string) ([]string, error) {
 }
 
 func regenRun(args []string) (retErr error) {
-	if len(args) < 1 || len(args) > 2 {
-		return fmt.Errorf("usage: hot-text regen-run RUST_WORKSPACE [OUT.ld]")
+	if len(args) < 1 || len(args) > 3 {
+		return fmt.Errorf("usage: hot-text regen-run RUST_WORKSPACE [OUT.ld [PACKED.ld]]")
 	}
 	root, err := findRepoRoot(".")
 	if err != nil {
@@ -141,12 +141,23 @@ func regenRun(args []string) (retErr error) {
 		return err
 	}
 	out := filepath.Join(ws, "hot-text.ld")
-	if len(args) == 2 {
+	if len(args) >= 2 {
 		out = args[1]
 		if !filepath.IsAbs(out) {
 			out = filepath.Join(root, out)
 		}
 		out, err = filepath.Abs(out)
+		if err != nil {
+			return err
+		}
+	}
+	packed := ""
+	if len(args) == 3 {
+		packed = args[2]
+		if !filepath.IsAbs(packed) {
+			packed = filepath.Join(root, packed)
+		}
+		packed, err = filepath.Abs(packed)
 		if err != nil {
 			return err
 		}
@@ -220,6 +231,12 @@ func regenRun(args []string) (retErr error) {
 		}
 	} else if err := copyFile(sharedOrder, newOrder); err != nil {
 		return err
+	}
+	if packed != "" {
+		profiles := append(append([]string{}, sharedProfiles...), extraProfiles...)
+		if err := packOrder(bin, profiles, newOrder, packed); err != nil {
+			return err
+		}
 	}
 	if err := previous.restore(); err != nil {
 		return err

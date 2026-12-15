@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Probe (throwaway, #291): does training the interpreter's hot-text order on the
-# compiler corpus (docs/spec/i259-native-compiler/corpus: the programs the AOT
-# order already trains on) cut Linux peak RSS on programs outside the training
-# set? Builds this tree's interpreter twice: order A (its own training) and
-# order B (the corpus added to the run workloads, in this checkout only). Both
-# run the held-out programs in probe/delrss/programs (none is in the corpus),
-# five times each, interleaved; the outputs must match.
+# Probe (throwaway, #291): does a window-packed interpreter order cut Linux peak
+# RSS on programs outside its training set? One regen-run profiles the workloads
+# and writes the profile-count order (A) and the window-packed order (B) from
+# the same profiles. Each links this tree's interpreter. The held-out programs
+# are the probe programs and the compiler corpus (none is a workload), run three
+# times each, interleaved; the outputs must match.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -15,52 +14,51 @@ mkdir -p "$out"
 cd "$root"
 
 echo "kernel $(uname -r) | $(grep -m1 'model name' /proc/cpuinfo) | nproc $(nproc)"
+echo "gofmt -l: [$(gofmt -l scripts/ci/go | tr '\n' ' ')]"
+go -C scripts/ci/go vet ./cmd/hot-text || echo "go vet failed"
+go -C scripts/ci/go test ./cmd/hot-text > "$out/gotest.log" 2>&1 || echo "go test failed"
+tail -3 "$out/gotest.log"
 go -C scripts/ci/go build -o "$out/hot-text" ./cmd/hot-text
 
-build() { # label: a fresh link with the order now in rust/hot-text.ld
+"$out/hot-text" regen-run "$root/rust" "$out/A-hot-text.ld" "$out/B-hot-text.ld" > "$out/regen.log" 2>&1 \
+  || { tail -30 "$out/regen.log"; exit 1; }
+grep -E "^packed order|^== " "$out/regen.log" || true
+
+build() { # label: link this tree with that label's order
+  cp "$out/$1-hot-text.ld" rust/hot-text.ld
   (cd rust && cargo clean -p clojure-rs && cargo build --release --locked --no-default-features -p clojure-rs) \
     > "$out/build-$1.log" 2>&1 || { tail -30 "$out/build-$1.log"; exit 1; }
   cp rust/target/release/clojure-rs "$out/$1-clojure-rs"
-  sha256sum "$out/$1-clojure-rs" >> "$out/shas.txt"
+  sha256sum "$out/$1-clojure-rs" | tee -a "$out/shas.txt"
+  readelf -SW "$out/$1-clojure-rs" | grep -E '\.text\.hot' | tee -a "$out/shas.txt" || true
+  echo "$1 ALIGN lines: $(grep -c ALIGN "$out/$1-hot-text.ld" || true)" | tee -a "$out/shas.txt"
 }
-
-"$out/hot-text" regen-run "$root/rust" "$out/A-hot-text.ld" > "$out/regen-A.log" 2>&1 \
-  || { tail -30 "$out/regen-A.log"; exit 1; }
-cp "$out/A-hot-text.ld" rust/hot-text.ld
 build A
+build B
 
-# Order B: the compiler corpus joins the interpreter's run workloads. Programs
-# that exit non-zero on empty stdin (the corpus's error tests) are left out:
-# the regeneration requires every workload to succeed.
+programs="$out/programs"
+mkdir -p "$programs"
+cp "$here"/programs/* "$programs/"
 corpus="docs/spec/i259-native-compiler/corpus"
-runws="scripts/bench/hot-text/run-workloads"
 kept=0
 for f in "$corpus"/*.clj; do
-  base=$(basename "$f")
-  if [ -e "$runws/$base" ]; then echo "name collision: $f"; exit 1; fi
+  base=$(basename "$f" .clj)
   if timeout 60 "$out/A-clojure-rs" run "$f" < /dev/null > /dev/null 2>&1; then
-    cp "$f" "$runws/$base"
+    cp "$f" "$programs/corpus-$base.clj"
+    : > "$programs/corpus-$base.in"
     kept=$((kept + 1))
   fi
 done
-echo "corpus programs kept for order B: $kept of $(ls "$corpus"/*.clj | wc -l)"
-"$out/hot-text" regen-run "$root/rust" "$out/B-hot-text.ld" > "$out/regen-B.log" 2>&1 \
-  || { tail -30 "$out/regen-B.log"; exit 1; }
-for f in "$corpus"/*.clj; do rm -f "$runws/$(basename "$f")"; done
-cp "$out/B-hot-text.ld" rust/hot-text.ld
-build B
+echo "held-out: $(ls "$programs"/*.clj | wc -l) programs ($kept of $(ls "$corpus"/*.clj | wc -l) corpus programs run cleanly)"
 
-mkdir -p "$out/programs"
-cp "$here"/programs/* "$out/programs/"
-: > "$out/empty.in"
 resident() { cat "$@" > /dev/null; }
-resident "$out/A-clojure-rs" "$out/B-clojure-rs" "$out"/programs/*
+resident "$out/A-clojure-rs" "$out/B-clojure-rs" "$programs"/*
 : > "$out/results.txt"
 : > "$out/outputs.txt"
-for prog in "$out"/programs/*.clj; do
+for prog in "$programs"/*.clj; do
   name=$(basename "$prog" .clj)
-  in="$out/programs/$name.in"
-  for _ in 1 2 3 4 5; do
+  in="$programs/$name.in"
+  for _ in 1 2 3; do
     for label in A B; do
       /usr/bin/time -f "%M" "$out/$label-clojure-rs" run "$prog" < "$in" \
         > "$out/stdout-$label-$name" 2> "$out/err-$label" || true
@@ -72,6 +70,7 @@ for prog in "$out"/programs/*.clj; do
   else
     echo "$name DIFFERENT" >> "$out/outputs.txt"
   fi
+  rm -f "$out/stdout-A-$name" "$out/stdout-B-$name"
 done
 
 python3 -I "$here/compare.py" "$out" | tee "$out/summary.txt"
