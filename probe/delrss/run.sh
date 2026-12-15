@@ -20,7 +20,7 @@ go -C scripts/ci/go test ./cmd/hot-text > "$out/gotest.log" 2>&1 || echo "go tes
 tail -3 "$out/gotest.log"
 go -C scripts/ci/go build -o "$out/hot-text" ./cmd/hot-text
 
-"$out/hot-text" regen-run "$root/rust" "$out/A-hot-text.ld" "$out/B-hot-text.ld" > "$out/regen.log" 2>&1 \
+"$out/hot-text" regen-run "$root/rust" "$out/A-hot-text.ld" "$out/B-hot-text.ld" "$out/C-hot-text.ld" > "$out/regen.log" 2>&1 \
   || { tail -30 "$out/regen.log"; exit 1; }
 grep -E "^packed order|^== " "$out/regen.log" || true
 
@@ -35,6 +35,7 @@ build() { # label: link this tree with that label's order
 }
 build A
 build B
+build C
 
 programs="$out/programs"
 mkdir -p "$programs"
@@ -52,25 +53,25 @@ done
 echo "held-out: $(ls "$programs"/*.clj | wc -l) programs ($kept of $(ls "$corpus"/*.clj | wc -l) corpus programs run cleanly)"
 
 resident() { cat "$@" > /dev/null; }
-resident "$out/A-clojure-rs" "$out/B-clojure-rs" "$programs"/*
+resident "$out/A-clojure-rs" "$out/B-clojure-rs" "$out/C-clojure-rs" "$programs"/*
 : > "$out/results.txt"
 : > "$out/outputs.txt"
 for prog in "$programs"/*.clj; do
   name=$(basename "$prog" .clj)
   in="$programs/$name.in"
   for _ in 1 2 3; do
-    for label in A B; do
+    for label in A B C; do
       /usr/bin/time -f "%M" "$out/$label-clojure-rs" run "$prog" < "$in" \
         > "$out/stdout-$label-$name" 2> "$out/err-$label" || true
       echo "$label $name $(tail -1 "$out/err-$label")" >> "$out/results.txt"
     done
   done
-  if cmp -s "$out/stdout-A-$name" "$out/stdout-B-$name"; then
-    echo "$name same" >> "$out/outputs.txt"
-  else
-    echo "$name DIFFERENT" >> "$out/outputs.txt"
-  fi
-  rm -f "$out/stdout-A-$name" "$out/stdout-B-$name"
+  status=same
+  for label in B C; do
+    cmp -s "$out/stdout-A-$name" "$out/stdout-$label-$name" || status=DIFFERENT
+  done
+  echo "$name $status" >> "$out/outputs.txt"
+  rm -f "$out/stdout-A-$name" "$out/stdout-B-$name" "$out/stdout-C-$name"
 done
 
 python3 -I "$here/compare.py" "$out" | tee "$out/summary.txt"

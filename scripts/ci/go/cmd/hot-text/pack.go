@@ -40,10 +40,15 @@ type packCluster struct {
 	bestAff int
 }
 
+// bulkBytes is the unit size above which a unit is left out of the clusters
+// (see packClusters) in the bulk variant of the order.
+const bulkBytes = windowBytes / 4
+
 // packOrder writes the window-packed order of the profiles' functions to out.
-// Each function is a unit of its own, placed by its exact section name, so a
-// profile touches the windows of the functions it runs and no others.
-func packOrder(bin string, profiles []string, out string) error {
+// A unit is a section glob, as in the profile-count order (an exact symbol
+// name does not match the linked section: LLVM suffixes and hashes differ).
+// Units bigger than bulk (when bulk > 0) follow the clusters.
+func packOrder(bin string, profiles []string, out string, bulk uint64) error {
 	sizes, err := exactSizes(bin)
 	if err != nil {
 		return err
@@ -90,8 +95,7 @@ func packOrder(bin string, profiles []string, out string) error {
 			units[index[name]].runs[word] |= bit
 		}
 	}
-	clusters := clusterWindows(units)
-	arrangeClusters(units, clusters)
+	clusters := packClusters(units, bulk)
 	text, starts := emitPacked(units, clusters, len(profiles))
 	if err := os.WriteFile(out, []byte(text), 0o644); err != nil {
 		return err
@@ -178,6 +182,43 @@ func clusterWindows(units []packUnit) []*packCluster {
 		}
 		recomputeBest(clusters, a)
 	}
+}
+
+// packClusters clusters the units and orders the clusters for the linker. Units
+// bigger than bulk (when bulk > 0) are not clustered: they follow the others,
+// hottest first, one to a cluster.
+func packClusters(units []packUnit, bulk uint64) []*packCluster {
+	var small, big []int
+	for i, u := range units {
+		if bulk > 0 && u.size > bulk {
+			big = append(big, i)
+		} else {
+			small = append(small, i)
+		}
+	}
+	sub := make([]packUnit, len(small))
+	for j, i := range small {
+		sub[j] = units[i]
+	}
+	clusters := clusterWindows(sub)
+	for _, c := range clusters {
+		for j, m := range c.members {
+			c.members[j] = small[m]
+		}
+	}
+	arrangeClusters(units, clusters)
+	bigClusters := make([]*packCluster, 0, len(big))
+	for _, i := range big {
+		bigClusters = append(bigClusters, &packCluster{
+			members: []int{i},
+			size:    units[i].size,
+			runs:    append([]uint64(nil), units[i].runs...),
+			alive:   true,
+			best:    -1,
+		})
+	}
+	arrangeClusters(units, bigClusters)
+	return append(clusters, bigClusters...)
 }
 
 // liveClusters returns the clusters still alive after clustering.

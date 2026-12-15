@@ -125,8 +125,8 @@ func workloadFiles(dir string) ([]string, error) {
 }
 
 func regenRun(args []string) (retErr error) {
-	if len(args) < 1 || len(args) > 3 {
-		return fmt.Errorf("usage: hot-text regen-run RUST_WORKSPACE [OUT.ld [PACKED.ld]]")
+	if len(args) < 1 || len(args) > 4 {
+		return fmt.Errorf("usage: hot-text regen-run RUST_WORKSPACE [OUT.ld [PACKED.ld [BULK-PACKED.ld]]]")
 	}
 	root, err := findRepoRoot(".")
 	if err != nil {
@@ -152,12 +152,23 @@ func regenRun(args []string) (retErr error) {
 		}
 	}
 	packed := ""
-	if len(args) == 3 {
+	if len(args) >= 3 {
 		packed = args[2]
 		if !filepath.IsAbs(packed) {
 			packed = filepath.Join(root, packed)
 		}
 		packed, err = filepath.Abs(packed)
+		if err != nil {
+			return err
+		}
+	}
+	packedBulk := ""
+	if len(args) == 4 {
+		packedBulk = args[3]
+		if !filepath.IsAbs(packedBulk) {
+			packedBulk = filepath.Join(root, packedBulk)
+		}
+		packedBulk, err = filepath.Abs(packedBulk)
 		if err != nil {
 			return err
 		}
@@ -234,8 +245,13 @@ func regenRun(args []string) (retErr error) {
 	}
 	if packed != "" {
 		profiles := append(append([]string{}, sharedProfiles...), extraProfiles...)
-		if err := packOrder(bin, profiles, packed); err != nil {
+		if err := packOrder(bin, profiles, packed, 0); err != nil {
 			return err
+		}
+		if packedBulk != "" {
+			if err := packOrder(bin, profiles, packedBulk, bulkBytes); err != nil {
+				return err
+			}
 		}
 	}
 	if err := previous.restore(); err != nil {
