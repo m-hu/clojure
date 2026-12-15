@@ -12,6 +12,9 @@ jobs:
         with:
           go-version-file: scripts/ci/go/go.mod
           cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Probe (throwaway, #291): where the interpreter's Linux peak RSS goes on
-# Delaunay, and how much of it is run-to-run noise. Builds this tree's
-# interpreter as h2h does (hot-text order regenerated, --no-default-features)
-# and runs the H2H Delaunay source (probe/delrss/delaunay.clj, the snippet
-# itself) on empty stdin, 7 points and 40 synthetic points, plus a trivial
-# program: nine sequential repeats, three concurrent copies, cold vs warm
-# page cache, the RssAnon/RssFile split at exit, and the text addresses
-# callgrind executes.
+# Probe (throwaway, #291): what the interpreter's and CPython's Linux peak RSS
+# are made of on Delaunay-sized programs, how much of it is run-to-run noise,
+# and how much depends on whether the binaries' pages are in the page cache.
+# Builds this tree's interpreter as h2h does (hot-text order regenerated,
+# --no-default-features). Programs: the H2H Delaunay source (probe/delrss/
+# delaunay.clj, the snippet itself) on empty stdin, 7 points and 40 points; a
+# trivial program; and a generated 482-line program of simple definitions for
+# the interpreter and for CPython. The memory split (RssAnon/RssFile) is read
+# at exit by an LD_PRELOAD destructor that only the measured program loads.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -26,13 +27,19 @@ cp "$out/hot-text.ld" rust/hot-text.ld
   || { tail -30 "$out/build.log"; exit 1; }
 bin="$out/clojure-rs"
 cp rust/target/release/clojure-rs "$bin"
-readelf -hW "$bin" | grep 'Type:' > "$out/elf.txt"
+{ sha256sum "$bin"; readelf -hW "$bin" | grep 'Type:'; } > "$out/elf.txt"
 readelf -SW "$bin" > "$out/sections.txt"
 cat "$out/elf.txt"
+
+PY=$(command -v python3)
+PYREAL=$(readlink -f "$PY")
+LIBPY=$(ldd "$PYREAL" | awk '/libpython/ {print $3; exit}' || true)
+echo "python $("$PY" -V 2>&1) at $PYREAL | libpython: ${LIBPY:-none linked}"
 
 cp "$here/delaunay.clj" "$out/delaunay.clj"
 cp "$here/trivial.clj" "$out/trivial.clj"
 cp "$here/delaunay7.in" "$out/delaunay7.in"
+printf 'print(1)\n' > "$out/trivial.py"
 : > "$out/empty.in"
 python3 -I - "$out/delaunay40.in" <<'PY'
 import random
@@ -43,6 +50,14 @@ pts = [(round(rng.uniform(0, 1000), 3), round(rng.uniform(0, 1000), 3)) for _ in
 with open(sys.argv[1], "w") as f:
     f.write(f"{len(pts)}\n")
     f.writelines(f"{x} {y}\n" for x, y in pts)
+PY
+python3 -I - "$out/gen482.clj" "$out/gen482.py" <<'PY'
+import sys
+
+with open(sys.argv[1], "w") as clj, open(sys.argv[2], "w") as py:
+    for i in range(482):
+        clj.write(f"(defn f{i} [x] (+ x {i}))\n")
+        py.write(f"f{i} = lambda x: x + {i}\n")
 PY
 
 # Copies the process's memory counters at exit (destructors run on exit()).
@@ -72,46 +87,62 @@ __attribute__((destructor)) static void exitstat(void) {
 C
 gcc -O2 -shared -fPIC -o "$out/exitstat.so" "$out/exitstat.c"
 
-# One run: prints "<tag> <peak KB from time> <status at exit: k=v ...>".
-one() { # tag prog input suffix
-  rm -f "$out/status.$4" "$out/err.$4"
-  EXITSTAT_OUT="$out/status.$4" LD_PRELOAD="$out/exitstat.so" \
-    /usr/bin/time -f "%M" "$bin" run "$2" < "$3" > /dev/null 2> "$out/err.$4" || true
+# One measured run: prints "<tag> <peak KB from time> <memory split at exit>".
+# The shim is set for the measured program only (env), never for /usr/bin/time.
+runcmd() { # tag suffix input cmd...
+  local tag=$1 suffix=$2 input=$3
+  shift 3
+  rm -f "$out/status.$suffix" "$out/err.$suffix"
+  /usr/bin/time -f "%M" env LD_PRELOAD="$out/exitstat.so" EXITSTAT_OUT="$out/status.$suffix" \
+    "$@" < "$input" > /dev/null 2> "$out/err.$suffix" || true
   local status=""
-  if [ -s "$out/status.$4" ]; then
-    status=$(awk '{sub(/:$/, "", $1); printf "%s=%s ", $1, $2}' "$out/status.$4")
+  if [ -s "$out/status.$suffix" ]; then
+    status=$(awk '{sub(/:$/, "", $1); printf "%s=%s ", $1, $2}' "$out/status.$suffix")
   fi
-  echo "$1 $(tail -1 "$out/err.$4") $status"
+  echo "$tag $(tail -1 "$out/err.$suffix") $status"
 }
 
-repeat_runs() { # tag prog input: nine sequential runs
-  for _ in 1 2 3 4 5 6 7 8 9; do one "$1" "$2" "$3" seq; done
+one() { # tag prog input suffix: the interpreter running a program
+  runcmd "$1" "$4" "$3" "$bin" run "$2"
 }
 
-concurrent_runs() { # tag prog input: three copies at once, nine rounds
-  for _ in 1 2 3 4 5 6 7 8 9; do
-    for j in 1 2 3; do one "$1-conc" "$2" "$3" "conc$j" & done
-    wait
-  done
-}
+# Make files resident in the page cache: read every page once.
+resident() { cat "$@" > /dev/null; }
 
-cold_runs() { # tag prog input: drop the page cache before each cold run
-  for _ in 1 2 3; do
-    sync
-    echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null || true
-    one "$1-cold" "$2" "$3" cold
-    one "$1-warm" "$2" "$3" warm
-  done
+# Empty the page cache; log whether the kernel accepted it (to drops.txt).
+drop() {
+  sync
+  if echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null; then echo "drop ok"; else echo "drop FAILED"; fi
+  grep -E '^(Cached|MemFree):' /proc/meminfo
 }
 
 prog="$out/delaunay.clj"
+gen="$out/gen482.clj"
 {
-  repeat_runs trivial "$out/trivial.clj" "$out/empty.in"
-  repeat_runs del-empty "$prog" "$out/empty.in"
-  repeat_runs del7 "$prog" "$out/delaunay7.in"
-  repeat_runs del40 "$prog" "$out/delaunay40.in"
-  concurrent_runs del7 "$prog" "$out/delaunay7.in"
-  cold_runs del7 "$prog" "$out/delaunay7.in"
+  resident "$bin" "$out"/*.clj "$out"/*.in "$out"/*.py "$PYREAL" $LIBPY
+  for _ in 1 2 3 4 5 6 7 8 9; do one trivial-res "$out/trivial.clj" "$out/empty.in" seq; done
+  for _ in 1 2 3 4 5 6 7 8 9; do one gen482-res "$gen" "$out/empty.in" seq; done
+  for _ in 1 2 3 4 5 6 7 8 9; do one del-empty-res "$prog" "$out/empty.in" seq; done
+  for _ in 1 2 3 4 5 6 7 8 9; do one del7-res "$prog" "$out/delaunay7.in" seq; done
+  for _ in 1 2 3 4 5 6 7 8 9; do one del40-res "$prog" "$out/delaunay40.in" seq; done
+  for _ in 1 2 3 4 5 6 7 8 9; do
+    for j in 1 2 3; do one del7-conc "$prog" "$out/delaunay7.in" "conc$j" & done
+    wait
+  done
+  for _ in 1 2 3 4 5; do
+    drop >> "$out/drops.txt"
+    one del7-cold "$prog" "$out/delaunay7.in" cold
+  done
+  for _ in 1 2 3 4 5; do
+    drop >> "$out/drops.txt"
+    one trivial-cold "$out/trivial.clj" "$out/empty.in" cold
+  done
+  for _ in 1 2 3 4 5 6 7 8 9; do runcmd py-trivial-res seq "$out/empty.in" "$PY" "$out/trivial.py"; done
+  for _ in 1 2 3 4 5 6 7 8 9; do runcmd py-gen482-res seq "$out/empty.in" "$PY" "$out/gen482.py"; done
+  for _ in 1 2 3 4 5; do
+    drop >> "$out/drops.txt"
+    runcmd py-trivial-cold cold "$out/empty.in" "$PY" "$out/trivial.py"
+  done
 } > "$out/runs.txt" 2>&1 || true
 
 for cfg in "trivial $out/trivial.clj $out/empty.in" "del-empty $prog $out/empty.in" \
