@@ -4,10 +4,8 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -19,8 +17,14 @@ const windowBytes = 65536
 // codeAlign is the alignment of each function in .text (16 bytes on x86-64).
 const codeAlign = 16
 
-// packUnit is one function of the order: its section name, its padded code
-// size, and the profiles that execute it (a bitset over the profile indexes).
+// bulkBytes is the unit size above which a unit is left out of the clusters
+// (see packClusters) in the bulk variant of the order.
+const bulkBytes = windowBytes / 4
+
+// packUnit is one unit of the order: the section glob that places it (as in
+// the profile-count order, since an exact symbol name does not match the
+// linked section), its padded code size, and the profiles that run it (a
+// bitset over the profile indexes).
 type packUnit struct {
 	name string
 	size uint64
@@ -40,21 +44,15 @@ type packCluster struct {
 	bestAff int
 }
 
-// bulkBytes is the unit size above which a unit is left out of the clusters
-// (see packClusters) in the bulk variant of the order.
-const bulkBytes = windowBytes / 4
-
 // packOrder writes the window-packed order of the profiles' functions to out.
-// A unit is a section glob, as in the profile-count order (an exact symbol
-// name does not match the linked section: LLVM suffixes and hashes differ).
 // Units bigger than bulk (when bulk > 0) follow the clusters.
 func packOrder(bin string, profiles []string, out string, bulk uint64) error {
-	sizes, err := exactSizes(bin)
+	sizes, err := sizesFromBinary(bin)
 	if err != nil {
 		return err
 	}
 	base := filepath.Base(bin)
-	profileNames := make([][]string, len(profiles))
+	profileGlobs := make([][]string, len(profiles))
 	present := map[string]bool{}
 	for p, path := range profiles {
 		executed, err := executedFunctions(path, base)
@@ -63,36 +61,39 @@ func packOrder(bin string, profiles []string, out string, bulk uint64) error {
 		}
 		seen := map[string]bool{}
 		for _, name := range executed {
-			if !symbolName.MatchString(name) || strings.HasPrefix(name, "0x") || seen[name] {
+			if !symbolName.MatchString(name) || strings.HasPrefix(name, "0x") {
 				continue
 			}
-			seen[name] = true
-			present[name] = true
-			profileNames[p] = append(profileNames[p], name)
+			g := globSymbol(name)
+			if !seen[g] {
+				seen[g] = true
+				present[g] = true
+				profileGlobs[p] = append(profileGlobs[p], g)
+			}
 		}
-		sort.Strings(profileNames[p])
+		sort.Strings(profileGlobs[p])
 	}
 	all := make([]string, 0, len(present))
-	for name := range present {
-		all = append(all, name)
+	for g := range present {
+		all = append(all, g)
 	}
 	sort.Strings(all)
 	words := len(profiles)/64 + 1
 	units := make([]packUnit, len(all))
 	index := make(map[string]int, len(all))
 	missing := 0
-	for i, name := range all {
-		index[name] = i
-		if sizes[name] == 0 {
+	for i, g := range all {
+		index[g] = i
+		if sizes[g] == 0 {
 			missing++
 		}
-		units[i] = packUnit{name: name, size: paddedSize(sizes[name]), runs: make([]uint64, words)}
+		units[i] = packUnit{name: g, size: paddedSize(sizes[g]), runs: make([]uint64, words)}
 	}
-	for p, names := range profileNames {
+	for p, globs := range profileGlobs {
 		word := p / 64
 		bit := uint64(1) << uint(p%64)
-		for _, name := range names {
-			units[index[name]].runs[word] |= bit
+		for _, g := range globs {
+			units[index[g]].runs[word] |= bit
 		}
 	}
 	clusters := packClusters(units, bulk)
@@ -108,32 +109,9 @@ func packOrder(bin string, profiles []string, out string, bulk uint64) error {
 	}
 	spanKB := span / 1024
 	windows := windowsPerProfile(units, starts, len(profiles))
-	fmt.Printf("packed order: %d functions in %d clusters, %d KB span, %d not in the binary; windows per profile %.1f\n",
-		len(units), len(clusters), spanKB, missing, windows)
+	fmt.Printf("packed order (bulk > %d bytes last): %d units in %d clusters, %d KB span, %d without code; windows per profile %.1f\n",
+		bulk, len(units), len(clusters), spanKB, missing, windows)
 	return nil
-}
-
-// exactSizes maps each defined function's exact symbol name to its code size,
-// from the binary's symbol table.
-func exactSizes(binary string) (map[string]uint64, error) {
-	out := map[string]uint64{}
-	cmd := exec.CommandContext(commandContext, "nm", "-S", "--defined-only", binary)
-	data, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("nm -S --defined-only %s: %w", binary, err)
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 4 || len(fields[2]) != 1 || !strings.ContainsRune("tTwW", rune(fields[2][0])) {
-			continue
-		}
-		n, err := strconv.ParseUint(fields[1], 16, 64)
-		if err != nil {
-			continue
-		}
-		out[fields[3]] += n
-	}
-	return out, nil
 }
 
 // clusterWindows joins units into clusters that each fit one window. Each
@@ -308,7 +286,7 @@ func paddedSize(size uint64) uint64 {
 	return size
 }
 
-// unitHotter orders units by the profiles that run them, then by name.
+// unitHotter orders units by the profiles that run them, then by glob.
 func unitHotter(units []packUnit, i, j int) bool {
 	hi, hj := runCount(units[i].runs), runCount(units[j].runs)
 	if hi != hj {
