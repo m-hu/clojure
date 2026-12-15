@@ -234,7 +234,7 @@ func regenRun(args []string) (retErr error) {
 	}
 	if packed != "" {
 		profiles := append(append([]string{}, sharedProfiles...), extraProfiles...)
-		if err := packOrder(bin, profiles, newOrder, packed); err != nil {
+		if err := packOrder(bin, profiles, packed); err != nil {
 			return err
 		}
 	}

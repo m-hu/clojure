@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -17,10 +19,10 @@ const windowBytes = 65536
 // codeAlign is the alignment of each function in .text (16 bytes on x86-64).
 const codeAlign = 16
 
-// packUnit is one function of the order: its glob, its padded code size, and
-// the profiles that execute it (a bitset over the profile indexes).
+// packUnit is one function of the order: its section name, its padded code
+// size, and the profiles that execute it (a bitset over the profile indexes).
 type packUnit struct {
-	glob string
+	name string
 	size uint64
 	runs []uint64
 }
@@ -39,52 +41,53 @@ type packCluster struct {
 }
 
 // packOrder writes the window-packed order of the profiles' functions to out.
-// countOrder is the profile-count order of the same profiles; its layout is
-// reported beside the packed one.
-func packOrder(bin string, profiles []string, countOrder, out string) error {
-	sizes, err := sizesFromBinary(bin)
+// Each function is a unit of its own, placed by its exact section name, so a
+// profile touches the windows of the functions it runs and no others.
+func packOrder(bin string, profiles []string, out string) error {
+	sizes, err := exactSizes(bin)
 	if err != nil {
 		return err
 	}
 	base := filepath.Base(bin)
-	profileGlobs := make([][]string, len(profiles))
+	profileNames := make([][]string, len(profiles))
 	present := map[string]bool{}
 	for p, path := range profiles {
-		names, err := executedFunctions(path, base)
+		executed, err := executedFunctions(path, base)
 		if err != nil {
 			return fmt.Errorf("read profile %s: %w", path, err)
 		}
 		seen := map[string]bool{}
-		for _, name := range names {
-			if !symbolName.MatchString(name) || strings.HasPrefix(name, "0x") {
+		for _, name := range executed {
+			if !symbolName.MatchString(name) || strings.HasPrefix(name, "0x") || seen[name] {
 				continue
 			}
-			g := globSymbol(name)
-			if !seen[g] {
-				seen[g] = true
-				present[g] = true
-				profileGlobs[p] = append(profileGlobs[p], g)
-			}
+			seen[name] = true
+			present[name] = true
+			profileNames[p] = append(profileNames[p], name)
 		}
-		sort.Strings(profileGlobs[p])
+		sort.Strings(profileNames[p])
 	}
-	globs := make([]string, 0, len(present))
-	for g := range present {
-		globs = append(globs, g)
+	all := make([]string, 0, len(present))
+	for name := range present {
+		all = append(all, name)
 	}
-	sort.Strings(globs)
+	sort.Strings(all)
 	words := len(profiles)/64 + 1
-	units := make([]packUnit, len(globs))
-	index := make(map[string]int, len(globs))
-	for i, g := range globs {
-		index[g] = i
-		units[i] = packUnit{glob: g, size: paddedSize(sizes[g]), runs: make([]uint64, words)}
+	units := make([]packUnit, len(all))
+	index := make(map[string]int, len(all))
+	missing := 0
+	for i, name := range all {
+		index[name] = i
+		if sizes[name] == 0 {
+			missing++
+		}
+		units[i] = packUnit{name: name, size: paddedSize(sizes[name]), runs: make([]uint64, words)}
 	}
-	for p, gs := range profileGlobs {
+	for p, names := range profileNames {
 		word := p / 64
 		bit := uint64(1) << uint(p%64)
-		for _, g := range gs {
-			units[index[g]].runs[word] |= bit
+		for _, name := range names {
+			units[index[name]].runs[word] |= bit
 		}
 	}
 	clusters := clusterWindows(units)
@@ -93,32 +96,40 @@ func packOrder(bin string, profiles []string, countOrder, out string) error {
 	if err := os.WriteFile(out, []byte(text), 0o644); err != nil {
 		return err
 	}
-	countGlobs, err := sectionGlobs(countOrder)
-	if err != nil {
-		return err
-	}
-	countStart := map[string]uint64{}
-	var cursor uint64
-	for _, g := range countGlobs {
-		if _, ok := countStart[g]; !ok {
-			countStart[g] = cursor
-			cursor += paddedSize(sizes[g])
-		}
-	}
-	countOffsets := make([]uint64, len(units))
 	var span uint64
 	for i, u := range units {
-		countOffsets[i] = countStart[u.glob]
 		if end := starts[i] + u.size; end > span {
 			span = end
 		}
 	}
-	packedWindows := windowsPerProfile(units, starts, len(profiles))
-	countWindows := windowsPerProfile(units, countOffsets, len(profiles))
 	spanKB := span / 1024
-	fmt.Printf("packed order: %d functions in %d clusters, %d KB span; windows per profile %.1f (count order %.1f)\n",
-		len(units), len(clusters), spanKB, packedWindows, countWindows)
+	windows := windowsPerProfile(units, starts, len(profiles))
+	fmt.Printf("packed order: %d functions in %d clusters, %d KB span, %d not in the binary; windows per profile %.1f\n",
+		len(units), len(clusters), spanKB, missing, windows)
 	return nil
+}
+
+// exactSizes maps each defined function's exact symbol name to its code size,
+// from the binary's symbol table.
+func exactSizes(binary string) (map[string]uint64, error) {
+	out := map[string]uint64{}
+	cmd := exec.CommandContext(commandContext, "nm", "-S", "--defined-only", binary)
+	data, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("nm -S --defined-only %s: %w", binary, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 4 || len(fields[2]) != 1 || !strings.ContainsRune("tTwW", rune(fields[2][0])) {
+			continue
+		}
+		n, err := strconv.ParseUint(fields[1], 16, 64)
+		if err != nil {
+			continue
+		}
+		out[fields[3]] += n
+	}
+	return out, nil
 }
 
 // clusterWindows joins units into clusters that each fit one window. Each
@@ -256,13 +267,13 @@ func paddedSize(size uint64) uint64 {
 	return size
 }
 
-// unitHotter orders units by the profiles that run them, then by glob.
+// unitHotter orders units by the profiles that run them, then by name.
 func unitHotter(units []packUnit, i, j int) bool {
 	hi, hj := runCount(units[i].runs), runCount(units[j].runs)
 	if hi != hj {
 		return hi > hj
 	}
-	return units[i].glob < units[j].glob
+	return units[i].name < units[j].name
 }
 
 // arrangeClusters puts each cluster's members hottest first, and the clusters
@@ -303,7 +314,7 @@ func emitPacked(units []packUnit, clusters []*packCluster, profiles int) (string
 			}
 		}
 		for _, m := range c.members {
-			fmt.Fprintf(&b, "    *(.text*.%s)\n", units[m].glob)
+			fmt.Fprintf(&b, "    *(.text*.%s)\n", units[m].name)
 			starts[m] = cursor
 			cursor += units[m].size
 		}

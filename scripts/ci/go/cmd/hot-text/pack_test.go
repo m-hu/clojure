@@ -10,10 +10,10 @@ import (
 // a whole window in size (run by profile 1), which fits with none of them.
 func packTestUnits() []packUnit {
 	return []packUnit{
-		{glob: "a", size: 100, runs: []uint64{1}},
-		{glob: "b", size: 100, runs: []uint64{1}},
-		{glob: "c", size: 100, runs: []uint64{2}},
-		{glob: "d", size: windowBytes, runs: []uint64{2}},
+		{name: "a", size: 100, runs: []uint64{1}},
+		{name: "b", size: 100, runs: []uint64{1}},
+		{name: "c", size: 100, runs: []uint64{2}},
+		{name: "d", size: windowBytes, runs: []uint64{2}},
 	}
 }
 
@@ -23,7 +23,7 @@ func TestClusterWindowsJoinsUnitsThatShareProfiles(t *testing.T) {
 	for _, c := range clusterWindows(units) {
 		var names []string
 		for _, m := range c.members {
-			names = append(names, units[m].glob)
+			names = append(names, units[m].name)
 		}
 		sort.Strings(names)
 		got = append(got, strings.Join(names, ","))
@@ -42,7 +42,7 @@ func TestEmitPackedStartsEachClusterInItsWindow(t *testing.T) {
 	want := []uint64{0, 100, 200, windowBytes}
 	for i := range units {
 		if starts[i] != want[i] {
-			t.Errorf("%s starts at %d, want %d", units[i].glob, starts[i], want[i])
+			t.Errorf("%s starts at %d, want %d", units[i].name, starts[i], want[i])
 		}
 	}
 	if n := strings.Count(text, "ALIGN(65536)"); n != 2 {
