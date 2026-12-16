@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Probe v15 (throwaway, #291): where does aot-rsrs's RSS noise come from?
-# M = master (bdb3264), P = the PR head (9f7e9b95c). Each side is built as the H2H's
-# AOT legs build it: default-feature clojure-rs, libcljrt.a, and libcljrt-v3.a (the
-# x86-64-v3 runtime). The AOT orders are the committed ones (not regenerated here).
-# Programs: the probe programs and the first corpus programs, compiled with
-# `clojure-rs build` and each binary run nine times, with ASLR on and with ASLR off
-# (setarch -R), interleaved. Also: RSS of the binaries' text sections and output checks.
+# Probe v16 (throwaway, #291): what does the PR add to the AOT binaries that regress?
+# M = master (bdb3264), P = the PR head (9f7e9b95c). Each side is built as the H2H's AOT
+# legs build it (default features, libcljrt.a, libcljrt-v3.a, committed AOT orders), but
+# the AOT binaries keep their symbols (--keep-symbols) for massif's allocation sites.
+# For the programs with the largest deterministic RSS differences in probe v15 (and two
+# that did not change): peak RSS (ASLR off, nine runs), peak heap (massif), and the
+# section sizes of each binary.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out="$here/out"
 bin="$root/probe-bin"
 rm -rf "$out" "$bin"
-mkdir -p "$out/aot" "$out/programs" "$out/corpus" "$bin"
+mkdir -p "$out/aot" "$out/programs" "$bin"
 cd "$root"
 
 echo "kernel $(uname -r) | $(grep -m1 'model name' /proc/cpuinfo) | nproc $(nproc)"
-echo "rustc $(rustc -V) | $(llvm-config --version 2>/dev/null || echo 'llvm-config not found') | LLVM_SYS_231_PREFIX=${LLVM_SYS_231_PREFIX:-unset}"
+echo "rustc $(rustc -V) | LLVM_SYS_231_PREFIX=${LLVM_SYS_231_PREFIX:-unset}"
 
 rm -rf "$root/M" "$root/P"
 mkdir -p "$root/M" "$root/P"
@@ -42,61 +42,33 @@ for label in M P; do
 done
 
 cp "$here"/programs/* "$out/programs/"
-i=0
-for f in docs/spec/i259-native-compiler/corpus/*.clj; do
-  i=$((i + 1))
-  if [ "$i" -le 18 ]; then
-    cp "$f" "$out/corpus/$(basename "$f")"
-  fi
-done
 : > "$out/empty.in"
-
-: > "$out/built.tsv"
-for label in M P; do
-  for p in "$out"/programs/*.clj "$out"/corpus/*.clj; do
-    group=$(basename "$(dirname "$p")")
-    name=$(basename "$p" .clj)
-    if "$bin/$label/clojure-rs" build "$p" -o "$out/aot/$label-$group-$name" > "$out/aot/$label-$group-$name.log" 2>&1; then
-      printf '%s\t%s\t%s\tok\n' "$label" "$group" "$name" >> "$out/built.tsv"
-    else
-      printf '%s\t%s\t%s\tfailed\n' "$label" "$group" "$name" >> "$out/built.tsv"
-    fi
-  done
-done
-echo "AOT builds: $(grep -c ok "$out/built.tsv") ok, $(grep -c failed "$out/built.tsv") failed"
-
-for b in "$out"/aot/*-*; do
-  case "$b" in *.log) continue ;; esac
-  readelf -SW "$b" > "$b.sections" 2>/dev/null || true
-done
-
-: > "$out/rss.tsv"
-: > "$out/outputs.tsv"
-while IFS=$'\t' read -r label group name status; do
-  [ "$status" = ok ] || continue
-  [ "$label" = M ] || continue
-  for mode in aslr noaslr; do
-    for _ in 1 2 3 4 5 6 7 8 9; do
-      for l in M P; do
-        exe="$out/aot/$l-$group-$name"
-        if [ "$mode" = aslr ]; then
-          timeout 60 /usr/bin/time -f "%M" -o "$out/time.txt" "$exe" < "$out/empty.in" \
-            > "$out/stdout-$l-$group-$name.txt" 2> /dev/null || true
-        else
-          timeout 60 setarch "$(uname -m)" -R /usr/bin/time -f "%M" -o "$out/time.txt" "$exe" < "$out/empty.in" \
-            > "$out/stdout-$l-$group-$name.txt" 2> /dev/null || true
-        fi
-        printf '%s\t%s\t%s\t%s\t%s\n' "$l" "$mode" "$group" "$name" "$(tail -1 "$out/time.txt" 2> /dev/null || echo NA)" \
-          >> "$out/rss.tsv"
-      done
-    done
-  done
-  if cmp -s "$out/stdout-M-$group-$name.txt" "$out/stdout-P-$group-$name.txt"; then
-    status=same
+for name in borrowed_args beam binomial delaunay conj_chain destructure_sources; do
+  if [ -f "$root/docs/spec/i259-native-compiler/corpus/$name.clj" ]; then
+    src="$root/docs/spec/i259-native-compiler/corpus/$name.clj"
   else
-    status=DIFFERENT
+    src="$here/programs/$name.clj"
   fi
-  printf '%s\t%s\t%s\n' "$group" "$name" "$status" >> "$out/outputs.tsv"
-done < "$out/built.tsv"
+  for label in M P; do
+    "$bin/$label/clojure-rs" build "$src" -o "$out/aot/$label-$name" --keep-symbols > "$out/aot/$label-$name.log" 2>&1 \
+      || { echo "build failed: $label $name"; tail -5 "$out/aot/$label-$name.log"; }
+  done
+done
 
-python3 -I "$here/analyze_aot.py" "$out" 2>&1 | tee "$out/summary.txt"
+for name in borrowed_args beam binomial delaunay conj_chain destructure_sources; do
+  for label in M P; do
+    exe="$out/aot/$label-$name"
+    [ -x "$exe" ] || continue
+    readelf -SW "$exe" > "$exe.sections"
+    for _ in 1 2 3 4 5 6 7 8 9; do
+      timeout 60 setarch "$(uname -m)" -R /usr/bin/time -f "%M" -o "$out/time.txt" "$exe" < "$out/empty.in" \
+        > /dev/null 2> /dev/null || true
+      printf '%s\t%s\t%s\n' "$label" "$name" "$(tail -1 "$out/time.txt")" >> "$out/rss.tsv"
+    done
+    timeout 900 valgrind --tool=massif --massif-out-file="$out/massif-$label-$name.out" "$exe" \
+      < "$out/empty.in" > /dev/null 2> "$out/massif-$label-$name.err" || true
+    ms_print "$out/massif-$label-$name.out" > "$out/massif-$label-$name.txt" 2>/dev/null || true
+  done
+done
+
+python3 -I "$here/analyze_aot16.py" "$out" 2>&1 | tee "$out/summary.txt"
