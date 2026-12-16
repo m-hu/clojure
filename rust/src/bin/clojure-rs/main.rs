@@ -120,6 +120,9 @@ fn main() -> ExitCode {
             Ok(None) => {}
         }
     }
+    if let Some(file) = plain_run_file(&argv) {
+        return cmd_run(Path::new(file), &[]);
+    }
     let cli = Cli::parse_from(argv);
     match cli.command {
         Command::Eval { form, edn } => cmd_eval(&form, edn),
@@ -152,6 +155,24 @@ fn main() -> ExitCode {
             },
         ),
         Command::Jit { file, args } => cmd_jit(&file, &args),
+    }
+}
+
+/// The script path of a plain `clojure-rs run FILE`, the form every script run takes.
+/// That form skips clap: its parser is large code that would otherwise run, and
+/// stay resident, on every invocation. Flags, extra arguments, an empty or
+/// dash-led path, help and usage errors all still go through `Cli::parse_from`,
+/// so their output is unchanged.
+fn plain_run_file(argv: &[OsString]) -> Option<&OsString> {
+    match argv {
+        [_, command, file]
+            if command.to_str() == Some("run")
+                && !file.as_encoded_bytes().is_empty()
+                && !file.as_encoded_bytes().starts_with(b"-") =>
+        {
+            Some(file)
+        }
+        _ => None,
     }
 }
 
@@ -1438,6 +1459,23 @@ mod tests {
             cmd_jit_compile(std::path::Path::new("in.clj"), "(+ 1 2)", &[]),
             ExitCode::from(1)
         );
+    }
+
+    #[test]
+    fn plain_run_file_takes_exactly_one_path() {
+        let argv = |parts: &[&str]| parts.iter().map(OsString::from).collect::<Vec<_>>();
+        let plain = argv(&["clojure-rs", "run", "a.clj"]);
+        assert_eq!(plain_run_file(&plain), Some(&OsString::from("a.clj")));
+        let other: [&[&str]; 5] = [
+            &["clojure-rs", "run"],
+            &["clojure-rs", "run", ""],
+            &["clojure-rs", "run", "-h"],
+            &["clojure-rs", "run", "a.clj", "x"],
+            &["clojure-rs", "eval", "1"],
+        ];
+        for parts in other {
+            assert_eq!(plain_run_file(&argv(parts)), None, "{parts:?}");
+        }
     }
 
     #[test]
