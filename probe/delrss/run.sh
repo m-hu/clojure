@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Probe (throwaway, #291): where does the PR's extra Delaunay RSS come from?
-# M = master (bdb3264), P = this checkout (the PR head). Each side regenerates its
-# own interpreter order, as the H2H does, and links with symbols kept. Measured:
-# section sizes, normalized symbol sizes, the two orders, peak RSS for the probe
-# programs, the corpus and the training set (three interleaved runs each, outputs
-# compared), per-mapping RSS at exit for Delaunay (three runs each), and the 64 KiB
-# windows of executed text for Delaunay.
+# Probe v13 (throwaway, #291): does codegen-units = 1 shrink the interpreter's text
+# and Delaunay's RSS, relative to the PR head? M = master (bdb3264), P = the PR head,
+# PC = the PR head built with CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1. The hot-text
+# orders for M and P are the ones probe v12 regenerated (orders/). PC uses P's order.
+# Measured: build times, section sizes, peak RSS for the probe programs, the corpus
+# and the training set (three interleaved runs each, outputs compared), per-mapping
+# RSS at exit for Delaunay, 64 KiB windows and instruction counts (callgrind) for
+# Delaunay, lexer, voronoi and earley.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -17,32 +18,33 @@ cd "$root"
 
 echo "kernel $(uname -r) | $(grep -m1 'model name' /proc/cpuinfo) | nproc $(nproc)"
 echo "rustc $(rustc -V)"
-go -C scripts/ci/go build -o "$out/hot-text" ./cmd/hot-text
 
-# M: master (needs full history; the workflow checks out with fetch-depth 0).
 rm -rf "$root/M"
 mkdir -p "$root/M"
 git archive bdb3264cdc8c3f38e43080978763db37664c999c rust | tar -x -C "$root/M"
 
-build() { # label workspace
-  cp "$out/$1-order.ld" "$2/hot-text.ld"
-  (cd "$2" && cargo clean -p clojure-rs && CARGO_PROFILE_RELEASE_STRIP=false \
-    cargo build --release --locked --no-default-features -p clojure-rs) > "$out/build-$1.log" 2>&1 \
-    || { tail -30 "$out/build-$1.log"; exit 1; }
-  cp "$2/target/release/clojure-rs" "$bin/$1-clojure-rs"
+timed_build() { # label workspace extra-env...
+  local label=$1 ws=$2
+  shift 2
+  local start end
+  start=$(date +%s)
+  (cd "$ws" && cargo clean -p clojure-rs && env "$@" CARGO_PROFILE_RELEASE_STRIP=false \
+    cargo build --release --locked --no-default-features -p clojure-rs) > "$out/build-$label.log" 2>&1 \
+    || { tail -30 "$out/build-$label.log"; exit 1; }
+  end=$(date +%s)
+  echo "$label build seconds: $((end - start))" | tee -a "$out/build-times.txt"
+  cp "$ws/target/release/clojure-rs" "$bin/$label-clojure-rs"
 }
 
-"$out/hot-text" regen-run "$root/rust" "$out/P-order.ld" > "$out/regen-P.log" 2>&1 \
-  || { tail -30 "$out/regen-P.log"; exit 1; }
-build P "$root/rust"
-"$out/hot-text" regen-run "$root/M/rust" "$out/M-order.ld" > "$out/regen-M.log" 2>&1 \
-  || { tail -30 "$out/regen-M.log"; exit 1; }
-build M "$root/M/rust"
+cp "$here/orders/M.ld" "$root/M/rust/hot-text.ld"
+timed_build M "$root/M/rust" PATH="$PATH"
+cp "$here/orders/P.ld" "$root/rust/hot-text.ld"
+timed_build P "$root/rust" PATH="$PATH"
+timed_build PC "$root/rust" PATH="$PATH" CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 
-for l in M P; do
+for l in M P PC; do
   readelf -SW "$bin/$l-clojure-rs" > "$out/sections-$l.txt"
   nm -S --defined-only "$bin/$l-clojure-rs" > "$out/symbols-$l.txt"
-  cp "$out/$l-order.ld" "$out/order-$l.ld"
 done
 sha256sum "$bin"/*-clojure-rs > "$out/shas.txt"
 
@@ -70,28 +72,32 @@ for w in "$out"/train/*.clj; do
 done
 echo "measured programs: $(wc -l < "$out/inputs.tsv")"
 
-cat "$bin"/M-clojure-rs "$bin"/P-clojure-rs "$out"/programs/* "$out"/corpus/* "$out"/train/* > /dev/null
+cat "$bin"/M-clojure-rs "$bin"/P-clojure-rs "$bin"/PC-clojure-rs "$out"/programs/* \
+  "$out"/corpus/* "$out"/train/* > /dev/null
 : > "$out/rss.tsv"
 : > "$out/outputs.tsv"
 while IFS=$'\t' read -r group name prog input; do
   for _ in 1 2 3; do
-    for label in M P; do
+    for label in M P PC; do
       timeout 60 /usr/bin/time -f "%M" -o "$out/time.txt" "$bin/$label-clojure-rs" run "$prog" \
         < "$input" > "$out/stdout-$label-$group-$name.txt" 2> /dev/null || true
       printf '%s\t%s\t%s\t%s\n' "$label" "$group" "$name" "$(tail -1 "$out/time.txt" 2> /dev/null || echo NA)" \
         >> "$out/rss.tsv"
     done
   done
-  if cmp -s "$out/stdout-M-$group-$name.txt" "$out/stdout-P-$group-$name.txt"; then
-    status=same
-  else
-    status=DIFFERENT
-  fi
-  printf '%s\t%s\t%s\n' "$group" "$name" "$status" >> "$out/outputs.tsv"
+  for pair in "M P" "P PC"; do
+    set -- $pair
+    if cmp -s "$out/stdout-$1-$group-$name.txt" "$out/stdout-$2-$group-$name.txt"; then
+      status=same
+    else
+      status=DIFFERENT
+    fi
+    printf '%s\t%s\t%s-%s\t%s\n' "$group" "$name" "$1" "$2" "$status" >> "$out/outputs.tsv"
+  done
 done < "$out/inputs.tsv"
 
 gcc -O2 -shared -fPIC -o "$out/smaps.so" "$here/smaps.c"
-for label in M P; do
+for label in M P PC; do
   for i in 1 2 3; do
     timeout 60 /usr/bin/time -f "%M" -o "$out/time-smaps.txt" env LD_PRELOAD="$out/smaps.so" \
       SMAPS_OUT="$out/smaps-$label-$i.txt" "$bin/$label-clojure-rs" run "$out/programs/delaunay.clj" \
@@ -99,10 +105,12 @@ for label in M P; do
   done
 done
 
-for label in M P; do
-  valgrind --tool=callgrind --dump-instr=yes --compress-pos=no --dump-line=no \
-    --callgrind-out-file="$out/cg/$label-probe-delaunay.cg" "$bin/$label-clojure-rs" run "$out/programs/delaunay.clj" \
-    < "$out/programs/delaunay.in" > /dev/null 2> "$out/cg/$label-probe-delaunay.err" || true
+for label in M P PC; do
+  for n in delaunay lexer voronoi earley; do
+    valgrind --tool=callgrind --dump-instr=yes --compress-pos=no --dump-line=no \
+      --callgrind-out-file="$out/cg/$label-probe-$n.cg" "$bin/$label-clojure-rs" run "$out/programs/$n.clj" \
+      < "$out/programs/$n.in" > /dev/null 2> "$out/cg/$label-probe-$n.err" || true
+  done
 done
 
-python3 -I "$here/analyze_v12.py" "$out" 2>&1 | tee "$out/summary.txt"
+python3 -I "$here/analyze_v13.py" "$out" 2>&1 | tee "$out/summary.txt"
