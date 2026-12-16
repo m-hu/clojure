@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Probe v16 (throwaway, #291): what does the PR add to the AOT binaries that regress?
+# Probe v17 (throwaway, #291): where the AOT binaries' extra peak RSS lives, and concurrency noise.
 # M = master (bdb3264), P = the PR head (9f7e9b95c). Each side is built as the H2H's AOT
 # legs build it (default features, libcljrt.a, libcljrt-v3.a, committed AOT orders), but
 # the AOT binaries keep their symbols (--keep-symbols) for massif's allocation sites.
@@ -55,20 +55,11 @@ for name in borrowed_args beam binomial delaunay conj_chain destructure_sources;
   done
 done
 
-for name in borrowed_args beam binomial delaunay conj_chain destructure_sources; do
+for name in borrowed_args beam destructure_sources binomial delaunay conj_chain; do
   for label in M P; do
     exe="$out/aot/$label-$name"
-    [ -x "$exe" ] || continue
-    readelf -SW "$exe" > "$exe.sections"
-    for _ in 1 2 3 4 5 6 7 8 9; do
-      timeout 60 setarch "$(uname -m)" -R /usr/bin/time -f "%M" -o "$out/time.txt" "$exe" < "$out/empty.in" \
-        > /dev/null 2> /dev/null || true
-      printf '%s\t%s\t%s\n' "$label" "$name" "$(tail -1 "$out/time.txt")" >> "$out/rss.tsv"
-    done
-    timeout 900 valgrind --tool=massif --massif-out-file="$out/massif-$label-$name.out" "$exe" \
-      < "$out/empty.in" > /dev/null 2> "$out/massif-$label-$name.err" || true
-    ms_print "$out/massif-$label-$name.out" > "$out/massif-$label-$name.txt" 2>/dev/null || true
+    [ -x "$exe" ] && readelf -SW "$exe" > "$exe.sections" || true
   done
 done
 
-python3 -I "$here/analyze_aot16.py" "$out" 2>&1 | tee "$out/summary.txt"
+python3 -I "$here/measure17.py" "$out" 2>&1 | tee "$out/summary.txt"
