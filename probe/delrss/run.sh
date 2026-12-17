@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Probe v22 (throwaway, #291): which pages does the PR's AOT binary touch that master's does
-# not? Both sides are built as probes v16/v17/v21 built them (committed orders). Each binary
-# is run once under valgrind lackey (--trace-mem), which records every instruction fetch and
-# data access; the analysis maps touched pages to sections and symbols. GNU time %M is kept
-# for reference (3 runs each).
+# Probe v23 (throwaway, #291): the window comparison of probe v22 with the AOT orders the H2H
+# itself used (run 49503370108's regen-aot artifacts, copied into h2h-orders/): master's
+# regenerated hot-text-aot.ld and aot-layout.dat for M, the PR head's for P. Each binary is
+# run once under valgrind lackey (--trace-mem) for the page and window analysis, and three
+# GNU time %M runs are kept for reference.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -21,6 +21,11 @@ rm -rf "$root/M" "$root/P"
 mkdir -p "$root/M" "$root/P"
 git archive bdb3264cdc8c3f38e43080978763db37664c999c rust | tar -x -C "$root/M"
 git archive 9f7e9b95c67ce6cb4d253e6c78ebb862c488cd4a rust | tar -x -C "$root/P"
+cp "$here/h2h-orders/M/hot-text-aot.ld" "$root/M/rust/hot-text-aot.ld"
+cp "$here/h2h-orders/M/aot-layout.dat" "$root/M/rust/aot-layout.dat"
+cp "$here/h2h-orders/P/hot-text-aot.ld" "$root/P/rust/hot-text-aot.ld"
+cp "$here/h2h-orders/P/aot-layout.dat" "$root/P/rust/aot-layout.dat"
+echo "orders in place: M globs $(grep -c '^    \*(' "$root/M/rust/hot-text-aot.ld"), P globs $(grep -c '^    \*(' "$root/P/rust/hot-text-aot.ld")"
 
 for label in M P; do
   ws="$root/$label/rust"
@@ -40,7 +45,7 @@ done
 
 cp "$here"/programs/* "$out/programs/"
 : > "$out/empty.in"
-for name in borrowed_args beam; do
+for name in borrowed_args beam binomial conj_chain; do
   if [ -f "$root/docs/spec/i259-native-compiler/corpus/$name.clj" ]; then
     src="$root/docs/spec/i259-native-compiler/corpus/$name.clj"
   else
@@ -53,7 +58,7 @@ for name in borrowed_args beam; do
   done
 done
 
-for name in borrowed_args beam; do
+for name in borrowed_args beam binomial conj_chain; do
   for label in M P; do
     exe="$out/aot/$label-$name"
     valgrind --tool=lackey --trace-mem=yes --log-file="$out/trace-$label-$name.txt" "$exe" \
@@ -66,7 +71,6 @@ for name in borrowed_args beam; do
     nm -n -S --defined-only "$exe" > "$out/$label-$name.symbols"
   done
 done
-echo "trace lines: $(wc -l "$out"/trace-*.txt | tail -1)"
-echo "GNU time maxrss (KB):"; sort "$out/gnu-time.txt" | uniq -c
+echo "GNU time maxrss (KB), label name value:"; sort "$out/gnu-time.txt" | uniq -c
 
-python3 -I "$here/analyze22.py" "$out" 2>&1 | tee "$out/summary.txt"
+python3 -I "$here/analyze23.py" "$out" 2>&1 | tee "$out/summary.txt"
