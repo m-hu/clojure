@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Probe v21 (throwaway, #291): does the libc string-function variant chosen at startup
-# change an AOT binary's peak RSS? Both sides are built as probes v16/v17 built them
-# (committed orders, no regeneration). Each binary is measured with GNU time %M, as the H2H
-# measures (probes v18/v19 read ru_maxrss from a Python parent, which reports the parent's
-# RSS: 13308 KB for every binary). Three modes on this one host, ASLR on as in the H2H:
-# default (glibc picks the string variants for this CPU), AVX2 variants forced
-# (GLIBC_TUNABLES glibc.cpu.hwcaps), and SSE2 forced.
+# Probe v22 (throwaway, #291): which pages does the PR's AOT binary touch that master's does
+# not? Both sides are built as probes v16/v17/v21 built them (committed orders). Each binary
+# is run once under valgrind lackey (--trace-mem), which records every instruction fetch and
+# data access; the analysis maps touched pages to sections and symbols. GNU time %M is kept
+# for reference (3 runs each).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -17,8 +15,7 @@ cd "$root"
 
 echo "kernel $(uname -r) | $(grep -m1 'model name' /proc/cpuinfo) | nproc $(nproc)"
 echo "avx512 flags: $(grep -o 'avx512[a-z]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
-echo "gnu time: $(/usr/bin/time --version | head -1)"
-echo "rustc $(rustc -V) | LLVM_SYS_231_PREFIX=${LLVM_SYS_231_PREFIX:-unset}"
+echo "rustc $(rustc -V) | valgrind $(valgrind --version)"
 
 rm -rf "$root/M" "$root/P"
 mkdir -p "$root/M" "$root/P"
@@ -29,7 +26,6 @@ for label in M P; do
   ws="$root/$label/rust"
   dir="$bin/$label"
   mkdir -p "$dir"
-  start=$(date +%s)
   (cd "$ws" && cargo build --release --locked -p clojure-rs \
     && cargo rustc --release --locked -p clj-rt --crate-type staticlib \
     && CARGO_TARGET_DIR=target-v3 RUSTFLAGS="-C target-cpu=x86-64-v3" \
@@ -37,7 +33,6 @@ for label in M P; do
     || { tail -40 "$out/build-$label.log"; exit 1; }
   cp "$ws/target/release/clojure-rs" "$ws/target/release/libcljrt.a" "$dir/"
   cp "$ws/target-v3/release/libcljrt.a" "$dir/libcljrt-v3.a"
-  echo "$label build seconds: $(($(date +%s) - start))"
   printf '(println (+ 1 2))\n' > "$out/smoke.clj"
   "$dir/clojure-rs" build "$out/smoke.clj" -o "$out/smoke-$label"
   test "$("$out/smoke-$label")" = "3"
@@ -45,7 +40,7 @@ done
 
 cp "$here"/programs/* "$out/programs/"
 : > "$out/empty.in"
-for name in borrowed_args beam binomial conj_chain; do
+for name in borrowed_args beam; do
   if [ -f "$root/docs/spec/i259-native-compiler/corpus/$name.clj" ]; then
     src="$root/docs/spec/i259-native-compiler/corpus/$name.clj"
   else
@@ -57,6 +52,21 @@ for name in borrowed_args beam binomial conj_chain; do
       || { echo "build failed: $label $name"; tail -5 "$out/aot/$label-$name.log"; }
   done
 done
-echo "AOT binaries: $(ls "$out/aot" | grep -c -E '^[MP]-[a-z_]+$') built"
 
-python3 -I "$here/measure21.py" "$out" 2>&1 | tee "$out/summary.txt"
+for name in borrowed_args beam; do
+  for label in M P; do
+    exe="$out/aot/$label-$name"
+    valgrind --tool=lackey --trace-mem=yes --log-file="$out/trace-$label-$name.txt" "$exe" \
+      < "$out/empty.in" > /dev/null 2>&1 || echo "lackey failed: $label $name"
+    for _ in 1 2 3; do
+      /usr/bin/time -f %M -o "$out/time.txt" "$exe" < "$out/empty.in" > /dev/null 2>&1 || true
+      echo "$label $name $(tail -1 "$out/time.txt")" >> "$out/gnu-time.txt"
+    done
+    readelf -SW "$exe" > "$out/$label-$name.sections"
+    nm -n -S --defined-only "$exe" > "$out/$label-$name.symbols"
+  done
+done
+echo "trace lines: $(wc -l "$out"/trace-*.txt | tail -1)"
+echo "GNU time maxrss (KB):"; sort "$out/gnu-time.txt" | uniq -c
+
+python3 -I "$here/analyze22.py" "$out" 2>&1 | tee "$out/summary.txt"
